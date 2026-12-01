@@ -1,0 +1,18 @@
+# systemd *user* unit. Copy to ~/.config/systemd/user/linkshades-matter.service,
+# then replace /path/to/linkshades-local and the node path with your own.
+# Needs lingering (loginctl enable-linger $USER) to run without a login session.
+# Node >= 20 is required.
+[Unit]
+Description=LinkShades Matter bridge (Alexa / Apple Home / Google Home)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/path/to/linkshades-local
+EnvironmentFile=/path/to/linkshades-local/.env
+ExecStart=/usr/bin/node matter-bridge.mjs
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
