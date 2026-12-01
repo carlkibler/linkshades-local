@@ -61,7 +61,7 @@ const CONFIG = {
     SHADE_MAX: parseInt(process.env.SHADE_MAX) || 100, // Command value for fully open
     
     // Data storage
-    DATA_FILE: './shades_data.json',
+    DATA_FILE: process.env.DATA_FILE || './shades_data.json',
 
     // Verbose per-connection WebSocket logging
     DEBUG_WS: process.env.DEBUG_WS === 'true'
@@ -69,10 +69,13 @@ const CONFIG = {
 
 // Shade connection timing (see header comment)
 const ACK_STATUS = process.env.SHADE_ACK !== 'false'; // reply {"chipID"} to each status
-const PING_INTERVAL_MS = 30000;     // liveness ping; the shade answers with pong
-const DEAD_AFTER_MS = 75000;        // no bytes from the shade this long = dead socket
-const ONLINE_GRACE_MS = 30000;      // seen within this window = online (covers reconnects)
-const QUEUE_TTL_MS = 60000;         // drop queued commands older than this
+// The *_MS env overrides exist so tests can run these timers fast.
+const envMs = (name, dflt) => Number(process.env[name]) || dflt;
+const PING_INTERVAL_MS = envMs('PING_INTERVAL_MS', 30000); // liveness ping; the shade answers with pong
+const DEAD_AFTER_MS = envMs('DEAD_AFTER_MS', 75000);       // no bytes from the shade this long = dead socket
+const ONLINE_GRACE_MS = envMs('ONLINE_GRACE_MS', 30000);   // seen within this window = online (covers reconnects)
+const QUEUE_TTL_MS = envMs('QUEUE_TTL_MS', 60000);         // drop queued commands older than this
+const SWEEP_MS = envMs('SWEEP_MS', 5000);                  // presence sweep interval
 
 // =============================================================================
 // MQTT CLIENT (optional - for Home Assistant)
@@ -273,7 +276,7 @@ setInterval(() => {
             console.log(`[QUEUE] ${chipID}: dropped stale command ${JSON.stringify(p.payload)}`);
         }
     }
-}, 5000).unref();
+}, SWEEP_MS).unref();
 
 // =============================================================================
 // WEBSOCKET SERVER
