@@ -4,3 +4,4 @@ shades_data.json
 .matter-storage/
 .playwright-mcp/
 AGENTS.local.md
+.claude/worktrees/

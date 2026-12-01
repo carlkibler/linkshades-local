@@ -118,7 +118,7 @@ travel varies by shade and window. `SHADE_MIN` is the command for fully closed a
 `SHADE_MAX` for fully open (defaults 73 and 100). The server maps your 0–100% onto that
 range.
 
-1. Use the dashboard's raw command box. Send `100`, then step down: `90`, `80`, `75`,
+1. Use the Calibrate panel on the shade's card (or `POST /command`). Send `100`, then step down: `90`, `80`, `75`,
    `73`, …
 2. Stop at the value where the shade is fully closed. The shade ignores commands below
    its own lower limit, so if a value does nothing, you've gone past it.
@@ -162,15 +162,23 @@ After editing `server.js` or `.env`, run `sudo systemctl restart linkshades`. Be
 ### Dashboard
 
 `http://<server-ip>:4000` shows each shade with its position, a slider, open and close
-buttons, presets, and an activity log. When the shade can't take a command right away,
-the log says `queued`, and the command goes out as the reply to the shade's next status.
+buttons, presets, and an activity log. Updates stream in live over Server-Sent Events
+(`/api/events`); the page falls back to polling every 3s if the stream drops. After a
+command the card shows "Moving to N%" until the shade reports its next status. Tap the
+pencil to rename a shade. Each card has a collapsed **Calibrate** panel (step a raw
+command up or down and send it) and the page ends with a collapsed "Advanced: raw JSON"
+box that sends arbitrary JSON to the shade. When the shade can't take a command right
+away, the log says `queued`, and the command goes out as the reply to the shade's next
+status.
 
 ### REST API
 
 | Method | Path | Body | Result |
 |---|---|---|---|
-| GET | `/api/health` | — | server, DNS, and MQTT status |
+| GET | `/api/health` | — | server, DNS, and MQTT status, plus `calibration: {min, max}` |
 | GET | `/api/shades` | — | every known shade (see fields below) |
+| GET | `/api/events` | — | Server-Sent Events stream: the `/api/shades` array on every state change, plus a keepalive comment every 25s |
+| POST | `/api/shades/{chipID}/name` | `{"name": "Bedroom"}` | rename (1–40 chars after trimming, else 400); persisted, and MQTT discovery is republished |
 | POST | `/api/shades/{chipID}/position` | `{"position": 0-100}` | calibrated move |
 | POST | `/api/shades/{chipID}/command` | `{"command": N}` | raw command, no calibration |
 | POST | `/api/shades/{chipID}/test` | any JSON | sent to the shade as is, for protocol research |
@@ -180,7 +188,7 @@ after 60s), or `"offline"` (not seen in 30s; nothing is queued).
 
 Shade fields: `chipID`, `name`, `online`, `model`, `firmware`, `rawPosition` (0–1000 as
 reported), `currentPosition` (calibrated %), `targetPosition` and `targetCommand` (last
-command sent), `pendingCommand`, `firstSeen`, `lastSeen`.
+command sent), `pendingCommand`, `moving` (a command was sent and the shade hasn't reported since; runtime only), `firstSeen`, `lastSeen`.
 
 ```bash
 curl -X POST http://<server-ip>:4000/api/shades/3398828/position \

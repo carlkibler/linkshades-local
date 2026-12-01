@@ -265,6 +265,7 @@ setInterval(() => {
             shade.online = false;
             console.log(`[SHADE] ${chipID}: OFFLINE (no poll for ${ONLINE_GRACE_MS / 1000}s)`);
             saveData();
+            broadcast();
             if (mqttClient?.connected) {
                 mqttClient.publish(`${CONFIG.MQTT_TOPIC_PREFIX}/${chipID}/available`, 'offline', { retain: true });
             }
@@ -359,6 +360,43 @@ function sendToShade(socket, data) {
 
 const pendingCommands = new Map(); // chipID -> { payload, queuedAt }
 
+// "Moving" = a command was sent/queued and the shade hasn't reported since.
+// Runtime only (never persisted). Entries expire so a lost command can't leave
+// the dashboard showing "Moving" forever.
+const MOVING_TTL_MS = 3 * 60 * 1000;
+const movingShades = new Map(); // chipID -> startedAt
+
+function isMoving(chipID) {
+    const t = movingShades.get(chipID);
+    return t !== undefined && Date.now() - t < MOVING_TTL_MS;
+}
+
+// Public JSON shape for a shade (shared by /api/shades and /api/events).
+function shadeView(s) {
+    return {
+        ...s,
+        online: isOnline(s.chipID),
+        pendingCommand: pendingCommands.get(s.chipID)?.payload.command ?? null,
+        moving: isMoving(s.chipID)
+    };
+}
+
+// Server-Sent Events: push the shade list to dashboards whenever state changes.
+const sseClients = new Set();
+function broadcast() {
+    if (sseClients.size === 0) return;
+    const msg = `data: ${JSON.stringify(Object.values(shadesDB.shades).map(shadeView))}\n\n`;
+    for (const c of sseClients) c.write(msg);
+}
+setInterval(() => {
+    let expired = false;
+    for (const [chipID, t] of movingShades) {
+        if (Date.now() - t >= MOVING_TTL_MS) { movingShades.delete(chipID); expired = true; }
+    }
+    if (expired) broadcast();
+    for (const c of sseClients) c.write(': keepalive\n\n');
+}, 25000).unref();
+
 function isOnline(chipID) {
     if (connectedShades.has(chipID)) return true;
     const seen = Date.parse(shadesDB.shades[chipID]?.lastSeen || '');
@@ -394,6 +432,8 @@ function sendCommand(chipID, command) {
     if (shade && result !== 'offline') {
         shade.targetCommand = command;
         shade.targetPosition = commandToPercent(command);
+        movingShades.set(chipID, Date.now());
+        broadcast();
     }
     return result;
 }
@@ -451,7 +491,8 @@ const server = http.createServer(async (req, res) => {
             mqtt: mqttClient?.connected || false,
             dnsResolved,
             dnsMatch,
-            serverIP: localIP
+            serverIP: localIP,
+            calibration: { min: CONFIG.SHADE_MIN, max: CONFIG.SHADE_MAX }
         }));
         return;
     }
@@ -459,12 +500,50 @@ const server = http.createServer(async (req, res) => {
     // List all shades
     if (url === '/api/shades') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        const shades = Object.values(shadesDB.shades).map(s => ({
-            ...s,
-            online: isOnline(s.chipID),
-            pendingCommand: pendingCommands.get(s.chipID)?.payload.command ?? null
-        }));
-        res.end(JSON.stringify(shades));
+        res.end(JSON.stringify(Object.values(shadesDB.shades).map(shadeView)));
+        return;
+    }
+
+    // Live updates (Server-Sent Events)
+    if (url === '/api/events') {
+        res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            'Connection': 'keep-alive',
+            'X-Accel-Buffering': 'no'
+        });
+        res.write('retry: 3000\n\n');
+        res.write(`data: ${JSON.stringify(Object.values(shadesDB.shades).map(shadeView))}\n\n`);
+        sseClients.add(res);
+        req.on('close', () => sseClients.delete(res));
+        return;
+    }
+
+    // Rename a shade
+    if (url.match(/^\/api\/shades\/(\d+)\/name$/) && req.method === 'POST') {
+        const chipID = url.match(/^\/api\/shades\/(\d+)\/name$/)[1];
+        let body = '';
+        req.on('data', chunk => body += chunk);
+        req.on('end', () => {
+            const fail = (code, error) => {
+                res.writeHead(code, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error }));
+            };
+            let name;
+            try { name = JSON.parse(body).name; } catch (e) { return fail(400, 'invalid JSON'); }
+            if (typeof name !== 'string') return fail(400, 'name must be a string');
+            name = name.trim();
+            if (name.length < 1 || name.length > 40) return fail(400, 'name must be 1-40 characters');
+            const shade = shadesDB.shades[chipID];
+            if (!shade) return fail(404, 'unknown shade');
+            shade.name = name;
+            saveData();
+            publishShadeDiscovery(chipID, shade);
+            broadcast();
+            console.log(`[API] Shade ${chipID}: renamed to "${name}"`);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ status: 'ok', chipID, name }));
+        });
         return;
     }
 
@@ -675,7 +754,10 @@ server.on('upgrade', (req, socket, head) => {
                         }
 
                         socket.lastStatusAt = Date.now();
+                        // A status with a command still queued isn't the move finishing.
+                        if (!pendingCommands.has(chipID)) movingShades.delete(chipID);
                         replyToStatus(chipID, socket);
+                        broadcast();
                     }
                 } catch (e) {
                     console.log(`[WS] Parse error: ${e.message}`);
@@ -704,11 +786,12 @@ server.on('upgrade', (req, socket, head) => {
 function getDashboardHTML() {
     const serverIP = getLocalIP();
     return `<!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
     <title>LinkShades Local Control</title>
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta charset="UTF-8">
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2316213e'/%3E%3Crect x='6' y='6' width='20' height='4' rx='1' fill='%233b82f6'/%3E%3Crect x='6' y='12' width='20' height='4' rx='1' fill='%233b82f6'/%3E%3Crect x='6' y='18' width='20' height='4' rx='1' fill='%233b82f6' opacity='.5'/%3E%3C/svg%3E">
     <style>
         * { box-sizing: border-box; margin: 0; padding: 0; }
         body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #1a1a2e; color: #eee; padding: 20px; min-height: 100vh; }
@@ -717,15 +800,27 @@ function getDashboardHTML() {
         .card { background: #16213e; padding: 20px; border-radius: 12px; margin-bottom: 15px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
         .online { color: #4ade80; }
         .offline { color: #f87171; }
-        .shade-name { font-size: 1.2em; font-weight: 600; }
+        .shade-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; margin-bottom: 6px; }
+        .name-wrap { display: flex; align-items: center; gap: 6px; min-width: 0; flex: 1; }
+        .shade-name { font-size: 1.2em; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+        .icon-btn { background: none; border: none; color: #94a3b8; cursor: pointer; font-size: 16px; padding: 8px; border-radius: 6px; min-width: 36px; min-height: 36px; }
+        .icon-btn:hover { background: #334155; color: #eee; }
+        .name-input { flex: 1; min-width: 0; padding: 8px 10px; border: 1px solid #3b82f6; border-radius: 6px; background: #0f172a; color: #eee; font-size: 1em; }
+        .status { white-space: nowrap; font-size: 0.9em; }
         .shade-info { font-size: 0.85em; opacity: 0.7; margin: 5px 0; }
-        .position-display { font-size: 3.5em; text-align: center; margin: 20px 0; font-weight: 300; }
-        .slider { width: 100%; height: 8px; border-radius: 4px; background: #334155; -webkit-appearance: none; margin: 20px 0; }
+        .position-display { font-size: 3.5em; text-align: center; margin: 20px 0 10px; font-weight: 300; }
+        .position-display.moving { color: #fbbf24; font-size: 2.2em; margin: 28px 0 18px; }
+        .moving-dot { display: inline-block; animation: pulse 1.2s ease-in-out infinite; }
+        @keyframes pulse { 50% { opacity: 0.3; } }
+        .slider { width: 100%; height: 8px; border-radius: 4px; background: #334155; -webkit-appearance: none; appearance: none; margin: 20px 0; }
         .slider::-webkit-slider-thumb { -webkit-appearance: none; width: 28px; height: 28px; background: #3b82f6; border-radius: 50%; cursor: pointer; }
+        .slider::-moz-range-thumb { width: 28px; height: 28px; background: #3b82f6; border: none; border-radius: 50%; cursor: pointer; }
+        .slider:disabled { opacity: 0.4; }
         .buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 15px 0; }
         .btn { padding: 16px; border: none; border-radius: 8px; background: #3b82f6; color: white; cursor: pointer; font-size: 16px; font-weight: 500; transition: all 0.2s; }
         .btn:hover { background: #2563eb; transform: translateY(-1px); }
         .btn:active { transform: translateY(0); }
+        .btn:disabled { opacity: 0.4; cursor: not-allowed; transform: none; }
         .btn-close { background: #6366f1; }
         .btn-close:hover { background: #4f46e5; }
         .btn-open { background: #22c55e; }
@@ -733,9 +828,18 @@ function getDashboardHTML() {
         .preset-buttons { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
         .preset-buttons .btn { padding: 12px 8px; font-size: 14px; background: #334155; }
         .preset-buttons .btn:hover { background: #475569; }
-        .log { background: #0f172a; padding: 12px; border-radius: 8px; font-size: 11px; max-height: 180px; overflow-y: auto; font-family: monospace; }
+        .log { background: #0f172a; padding: 12px; border-radius: 8px; font-size: 11px; max-height: 180px; overflow-y: auto; font-family: monospace; white-space: pre-wrap; }
         .section-title { font-size: 0.9em; font-weight: 600; margin-bottom: 10px; opacity: 0.8; }
         .test-input { width: 100%; padding: 10px; border: 1px solid #334155; border-radius: 6px; background: #0f172a; color: #eee; font-family: monospace; font-size: 12px; margin-bottom: 10px; }
+        details { margin-top: 14px; border-top: 1px solid #263550; padding-top: 12px; }
+        summary { cursor: pointer; font-size: 0.9em; font-weight: 600; opacity: 0.85; padding: 6px 0; }
+        .cal-note { font-size: 0.8em; opacity: 0.65; margin: 8px 0 12px; line-height: 1.7; }
+        .cal-note code { background: #1e293b; padding: 2px 6px; border-radius: 4px; color: #93c5fd; }
+        .stepper { display: grid; grid-template-columns: repeat(2, 1fr) 1.3fr repeat(2, 1fr); gap: 6px; align-items: stretch; }
+        .stepper .btn { padding: 12px 4px; font-size: 14px; background: #334155; }
+        .stepper .btn:hover { background: #475569; }
+        .stepper .cal-val { text-align: center; font-size: 1.2em; margin: 0; padding: 8px 2px; }
+        .cal-send { width: 100%; margin-top: 10px; }
         .steps { display: flex; flex-direction: column; gap: 12px; }
         .step { display: flex; align-items: flex-start; gap: 12px; }
         .step-icon { width: 24px; height: 24px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 13px; flex-shrink: 0; margin-top: 1px; background: #334155; color: #94a3b8; }
@@ -751,12 +855,13 @@ function getDashboardHTML() {
         .dns-hint code { background: #1e293b; padding: 2px 6px; border-radius: 4px; font-size: 0.85em; color: #93c5fd; }
         .dns-hint ul { margin: 8px 0 0 16px; font-size: 0.85em; opacity: 0.75; line-height: 1.8; }
         .dns-hint .dns-arrow { font-size: 0.85em; margin: 10px 0 0; opacity: 0.8; }
+        button:focus-visible, input:focus-visible, summary:focus-visible { outline: 2px solid #93c5fd; outline-offset: 2px; }
     </style>
 </head>
 <body>
     <div class="container">
         <h1>🏠 LinkShades Control</h1>
-        
+
         <div class="card">
             <div class="steps">
                 <div class="step done">
@@ -769,14 +874,14 @@ function getDashboardHTML() {
                 <div class="step waiting" id="stepDns">
                     <div class="step-icon"><span class="spin">↻</span></div>
                     <div>
-                        <div class="step-label">DNS redirect</div>
+                        <div class="step-label" id="stepDnsLabel">DNS redirect</div>
                         <div class="step-sub" id="stepDnsSub">Point shade.linkshades.com → this server</div>
                     </div>
                 </div>
                 <div class="step waiting" id="stepShade">
                     <div class="step-icon"><span class="spin">↻</span></div>
                     <div>
-                        <div class="step-label">Waiting for shade</div>
+                        <div class="step-label" id="stepShadeLabel">Waiting for shade</div>
                         <div class="step-sub" id="stepShadeSub">Power-cycle shade after DNS is set</div>
                     </div>
                 </div>
@@ -809,170 +914,335 @@ function getDashboardHTML() {
 
         <div class="card">
             <div class="section-title">Activity Log</div>
-            <div class="log" id="log"><span style="opacity:0.4">No activity yet</span></div>
+            <div class="log" id="log" aria-live="polite"><span style="opacity:0.4">No activity yet</span></div>
         </div>
 
         <div class="card">
-            <div class="section-title">🔧 Raw Command</div>
-            <input type="text" class="test-input" id="testChipID" placeholder="Shade ID">
-            <input type="text" class="test-input" id="testCmd" value='{"command":100}'>
-            <button class="btn" onclick="sendTest()" style="width:100%">Send Command</button>
+            <details style="margin:0;border:0;padding:0">
+                <summary>Advanced: raw JSON</summary>
+                <p class="cal-note">Sends arbitrary JSON straight to the shade hardware. The firmware's handling of unknown frames is untested; stick to <code>{"command":N}</code> in the calibrated range.</p>
+                <label for="testChipID" class="section-title" style="display:block">Shade ID</label>
+                <input type="text" class="test-input" id="testChipID" placeholder="Shade ID">
+                <label for="testCmd" class="section-title" style="display:block">JSON payload</label>
+                <input type="text" class="test-input" id="testCmd" value='{"command":100}'>
+                <button class="btn" onclick="sendTest()" style="width:100%">Send JSON</button>
+            </details>
         </div>
     </div>
-    
+
     <script>
+        var cal = { min: null, max: null };
+        var cards = {};        // chipID -> card state + elements
+
         function log(msg) {
-            const el = document.getElementById('log');
-            const time = new Date().toLocaleTimeString();
-            if (el.querySelector('span')) el.innerHTML = '';
-            el.innerHTML = time + ': ' + msg + '\\n' + el.innerHTML;
-            if (el.innerHTML.length > 5000) el.innerHTML = el.innerHTML.substring(0, 5000);
+            var el = document.getElementById('log');
+            var time = new Date().toLocaleTimeString();
+            if (el.querySelector('span')) el.textContent = '';
+            el.textContent = (time + ': ' + msg + '\\n' + el.textContent).substring(0, 5000);
         }
-        
+
+        function ago(iso) {
+            var t = Date.parse(iso || '');
+            if (!isFinite(t)) return 'never';
+            var s = Math.max(0, Math.round((Date.now() - t) / 1000));
+            if (s < 5) return 'just now';
+            if (s < 60) return s + 's ago';
+            if (s < 3600) return Math.floor(s / 60) + 'm ago';
+            if (s < 86400) return Math.floor(s / 3600) + 'h ago';
+            return Math.floor(s / 86400) + 'd ago';
+        }
+
         async function sendTest() {
-            const cmd = document.getElementById('testCmd').value;
-            const chipID = document.getElementById('testChipID').value.trim();
+            var cmd = document.getElementById('testCmd').value;
+            var chipID = document.getElementById('testChipID').value.trim();
             if (!chipID) { log('Error: enter a shade ID first'); return; }
             log('>>> ' + cmd);
             try {
-                const r = await fetch('/api/shades/' + chipID + '/test', {
+                var r = await fetch('/api/shades/' + encodeURIComponent(chipID) + '/test', {
                     method: 'POST',
                     headers: {'Content-Type': 'application/json'},
                     body: cmd
                 });
-                const d = await r.json();
+                var d = await r.json();
                 log('Sent: ' + JSON.stringify(d.data || d));
             } catch(e) {
                 log('Error: ' + e.message);
             }
         }
-        
-        function setStep(id, state, sub) {
-            const el = document.getElementById(id);
+
+        function setStep(id, state, sub, label) {
+            var el = document.getElementById(id);
             el.className = 'step ' + state;
-            const icon = el.querySelector('.step-icon');
+            var icon = el.querySelector('.step-icon');
             if (state === 'done')    icon.innerHTML = '✓';
             else if (state === 'waiting') icon.innerHTML = '<span class="spin">↻</span>';
             else if (state === 'error')   icon.innerHTML = '✕';
             else icon.innerHTML = '○';
             if (sub !== undefined) document.getElementById(id + 'Sub').textContent = sub;
+            if (label !== undefined) document.getElementById(id + 'Label').textContent = label;
         }
 
-        async function loadShades() {
-            try {
-                const [health, shades] = await Promise.all([
-                    fetch('/api/health').then(r => r.json()),
-                    fetch('/api/shades').then(r => r.json())
-                ]);
-
-                // DNS step (server-verified)
-                if (health.dnsMatch) {
-                    setStep('stepDns', 'done', 'shade.linkshades.com → ' + health.dnsResolved);
-                    document.getElementById('dnsCard').style.display = 'none';
-                } else if (health.dnsResolved) {
-                    setStep('stepDns', 'error', 'Resolves to ' + health.dnsResolved + ', expected ' + health.serverIP);
-                } else {
-                    setStep('stepDns', 'error', 'shade.linkshades.com not resolving — check DNS');
-                }
-
-                // MQTT step
-                const mqttStep = document.getElementById('stepMqtt');
-                if (health.mqttEnabled) {
-                    mqttStep.style.display = '';
-                    if (health.mqtt) {
-                        setStep('stepMqtt', 'done', 'Connected to broker');
-                    } else {
-                        setStep('stepMqtt', 'error', 'Cannot reach MQTT broker');
-                    }
-                }
-
-                const anyOnline = shades.some(s => s.online);
-                const knownShades = shades.length > 0;
-
-                // Shade step
-                if (anyOnline) {
-                    const count = shades.filter(s => s.online).length;
-                    setStep('stepShade', 'done', count + ' shade' + (count > 1 ? 's' : '') + ' connected');
-                } else if (knownShades) {
-                    setStep('stepShade', 'error', 'Shade offline — power-cycle to reconnect');
-                } else {
-                    setStep('stepShade', 'waiting', 'Power-cycle shade after DNS is set');
-                }
-
-                // Auto-fill raw command chipID
-                const testChipIDInput = document.getElementById('testChipID');
-                if (!testChipIDInput.value && shades.length > 0) testChipIDInput.value = shades[0].chipID;
-
-                // Shade cards
-                if (shades.length === 0) {
-                    document.getElementById('shades').innerHTML = '';
-                    return;
-                }
-                let html = '';
-                for (const s of shades) {
-                    html += \`
-                        <div class="card">
-                            <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
-                                <span class="shade-name">\${s.name || 'LinkShade'}</span>
-                                <span class="\${s.online ? 'online' : 'offline'}">● \${s.online ? 'Online' : 'Offline'}</span>
-                            </div>
-                            <div class="shade-info">ID: \${s.chipID} | Model: \${s.model || '?'} | FW: \${s.firmware || '?'}</div>
-                            <div class="shade-info">Raw position: \${s.rawPosition != null ? Math.round(s.rawPosition) : '?'}\${s.pendingCommand != null ? ' · command queued for next poll' : ''}</div>
-                            <div class="position-display">\${s.currentPosition != null ? s.currentPosition : '—'}%</div>
-                            <input type="range" class="slider" min="0" max="100" value="\${s.currentPosition || 0}"
-                                   onchange="setPosition('\${s.chipID}', this.value)" \${s.online ? '' : 'disabled'}>
-                            <div class="buttons">
-                                <button class="btn btn-close" onclick="setPosition('\${s.chipID}', 0)" \${s.online ? '' : 'disabled'}>⬇️ Close</button>
-                                <button class="btn btn-open" onclick="setPosition('\${s.chipID}', 100)" \${s.online ? '' : 'disabled'}>⬆️ Open</button>
-                            </div>
-                            <div class="section-title">Presets</div>
-                            <div class="preset-buttons">
-                                <button class="btn" onclick="setPosition('\${s.chipID}', 25)" \${s.online ? '' : 'disabled'}>25%</button>
-                                <button class="btn" onclick="setPosition('\${s.chipID}', 50)" \${s.online ? '' : 'disabled'}>50%</button>
-                                <button class="btn" onclick="setPosition('\${s.chipID}', 75)" \${s.online ? '' : 'disabled'}>75%</button>
-                                <button class="btn" onclick="setPosition('\${s.chipID}', 90)" \${s.online ? '' : 'disabled'}>90%</button>
-                            </div>
-                        </div>
-                    \`;
-                }
-                document.getElementById('shades').innerHTML = html;
-            } catch(e) {
-                log('Error loading: ' + e.message);
+        function applyHealth(health) {
+            if (health.calibration) {
+                cal = health.calibration;
+                for (var id in cards) updateCal(cards[id]);
+            }
+            if (health.dnsMatch) {
+                setStep('stepDns', 'done', 'shade.linkshades.com → ' + health.dnsResolved);
+                document.getElementById('dnsCard').style.display = 'none';
+            } else if (health.dnsResolved) {
+                setStep('stepDns', 'error', 'Resolves to ' + health.dnsResolved + ', expected ' + health.serverIP);
+            } else {
+                setStep('stepDns', 'error', 'shade.linkshades.com not resolving — check DNS');
+            }
+            var mqttStep = document.getElementById('stepMqtt');
+            if (health.mqttEnabled) {
+                mqttStep.style.display = '';
+                if (health.mqtt) setStep('stepMqtt', 'done', 'Connected to broker');
+                else setStep('stepMqtt', 'error', 'Cannot reach MQTT broker');
             }
         }
-        
+
+        async function loadHealth() {
+            try { applyHealth(await (await fetch('/api/health')).json()); }
+            catch (e) { log('Error loading health: ' + e.message); }
+        }
+
+        function el(tag, cls, text) {
+            var e = document.createElement(tag);
+            if (cls) e.className = cls;
+            if (text != null) e.textContent = text;
+            return e;
+        }
+        function btn(label, aria, cls, onclick) {
+            var b = el('button', 'btn ' + (cls || ''), label);
+            b.type = 'button';
+            if (aria) b.setAttribute('aria-label', aria);
+            b.onclick = onclick;
+            return b;
+        }
+
+        function buildCard(chipID) {
+            var c = { chipID: chipID, editing: false, dragging: false, calTouched: false };
+            c.root = el('div', 'card');
+
+            var head = el('div', 'shade-head');
+            c.nameWrap = el('div', 'name-wrap');
+            c.nameEl = el('span', 'shade-name');
+            c.renameBtn = el('button', 'icon-btn', '✎');
+            c.renameBtn.type = 'button';
+            c.renameBtn.onclick = function () { startRename(c); };
+            c.nameWrap.append(c.nameEl, c.renameBtn);
+            c.statusEl = el('span', 'status');
+            head.append(c.nameWrap, c.statusEl);
+
+            c.info = el('div', 'shade-info');
+            c.info2 = el('div', 'shade-info');
+            c.pos = el('div', 'position-display');
+            c.pos.setAttribute('aria-live', 'polite');
+
+            c.slider = el('input', 'slider');
+            c.slider.type = 'range'; c.slider.min = 0; c.slider.max = 100; c.slider.value = 0;
+            c.slider.oninput = function () { c.dragging = true; };
+            c.slider.onchange = function () { c.dragging = false; setPosition(chipID, c.slider.value); };
+
+            var row = el('div', 'buttons');
+            c.btnClose = btn('⬇️ Close', 'Close shade', 'btn-close', function () { setPosition(chipID, 0); });
+            c.btnOpen = btn('⬆️ Open', 'Open shade', 'btn-open', function () { setPosition(chipID, 100); });
+            row.append(c.btnClose, c.btnOpen);
+
+            var presets = el('div', 'preset-buttons');
+            c.presetBtns = [25, 50, 75, 90].map(function (p) {
+                return btn(p + '%', 'Move shade to ' + p + ' percent', '', function () { setPosition(chipID, p); });
+            });
+            presets.append.apply(presets, c.presetBtns);
+
+            var det = el('details');
+            det.append(el('summary', '', 'Calibrate'));
+            c.calNote = el('p', 'cal-note');
+            var stepper = el('div', 'stepper');
+            c.calVal = el('input', 'test-input cal-val');
+            c.calVal.type = 'number'; c.calVal.min = 0; c.calVal.max = 100; c.calVal.value = 100;
+            c.calVal.setAttribute('aria-label', 'Raw command value');
+            c.calVal.oninput = function () { c.calTouched = true; };
+            function step(d) {
+                return btn((d > 0 ? '+' : '−') + Math.abs(d), (d > 0 ? 'Increase' : 'Decrease') + ' raw command by ' + Math.abs(d), '', function () {
+                    var v = parseInt(c.calVal.value, 10);
+                    if (!isFinite(v)) v = cal.max || 100;
+                    c.calVal.value = Math.max(0, Math.min(100, v + d));
+                    c.calTouched = true;
+                });
+            }
+            stepper.append(step(-5), step(-1), c.calVal, step(1), step(5));
+            c.calSend = btn('Send', 'Send raw command value to shade', 'cal-send', function () {
+                var v = parseInt(c.calVal.value, 10);
+                if (!isFinite(v) || v < 0 || v > 100) { log('Raw command must be 0-100'); return; }
+                sendCmd(chipID, v);
+            });
+            det.append(c.calNote, stepper, c.calSend);
+
+            c.root.append(head, c.info, c.info2, c.pos, c.slider, row, el('div', 'section-title', 'Presets'), presets, det);
+            document.getElementById('shades').appendChild(c.root);
+            return c;
+        }
+
+        function updateCal(c) {
+            if (cal.min == null) return;
+            c.calNote.textContent = '';
+            c.calNote.append('Step the raw command, press Send, and watch the blind. Current range: ',
+                el('code', '', 'SHADE_MIN=' + cal.min + ' (closed)'), ' ', el('code', '', 'SHADE_MAX=' + cal.max + ' (open)'),
+                '. To change them, set them in .env and restart the server.');
+        }
+
+        function startRename(c) {
+            if (c.editing) return;
+            c.editing = true;
+            var input = el('input', 'name-input');
+            input.type = 'text'; input.maxLength = 40; input.value = c.shade.name || '';
+            input.setAttribute('aria-label', 'Shade name');
+            var done = false;
+            function finish(save) {
+                if (done) return;
+                done = true;
+                c.editing = false;
+                var v = input.value.trim();
+                c.nameWrap.replaceChild(c.nameEl, input);
+                c.renameBtn.style.display = '';
+                if (save && v && v !== c.shade.name) renameShade(c.chipID, v);
+            }
+            input.onkeydown = function (e) {
+                if (e.key === 'Enter') finish(true);
+                else if (e.key === 'Escape') finish(false);
+            };
+            input.onblur = function () { finish(true); };
+            c.nameWrap.replaceChild(input, c.nameEl);
+            c.renameBtn.style.display = 'none';
+            input.focus(); input.select();
+        }
+
+        async function renameShade(chipID, name) {
+            try {
+                var r = await fetch('/api/shades/' + chipID + '/name', {
+                    method: 'POST', headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({ name: name })
+                });
+                var j = await r.json();
+                log(r.ok ? 'Renamed to "' + j.name + '"' : 'Rename failed: ' + j.error);
+            } catch (e) { log('Error: ' + e.message); }
+        }
+
+        function renderShades(shades) {
+            var anyOnline = shades.some(function (s) { return s.online; });
+            if (anyOnline) {
+                var n = shades.filter(function (s) { return s.online; }).length;
+                setStep('stepShade', 'done', n + ' shade' + (n > 1 ? 's' : '') + ' connected', 'Shade connected');
+            } else if (shades.length) {
+                setStep('stepShade', 'error', 'Shade offline — power-cycle to reconnect', 'Shade offline');
+            } else {
+                setStep('stepShade', 'waiting', 'Power-cycle shade after DNS is set', 'Waiting for shade');
+            }
+
+            var testChip = document.getElementById('testChipID');
+            if (!testChip.value && shades.length) testChip.value = shades[0].chipID;
+
+            var seen = {};
+            shades.forEach(function (s) {
+                seen[s.chipID] = true;
+                var c = cards[s.chipID] || (cards[s.chipID] = buildCard(s.chipID));
+                c.shade = s;
+                var off = !s.online;
+                if (!c.editing) c.nameEl.textContent = s.name || 'LinkShade';
+                c.renameBtn.setAttribute('aria-label', 'Rename ' + (s.name || 'shade'));
+                c.statusEl.className = 'status ' + (s.online ? 'online' : 'offline');
+                c.statusEl.textContent = '● ' + (s.online ? 'Online' : 'Offline');
+                c.info.textContent = 'ID: ' + s.chipID + ' | Model: ' + (s.model || '?') + ' | FW: ' + (s.firmware || '?');
+                c.lastSeen = s.lastSeen;
+                c.rawPos = s.rawPosition != null ? Math.round(s.rawPosition) : '?';
+                c.queued = s.pendingCommand != null;
+                if (s.moving && s.targetPosition != null) {
+                    c.pos.className = 'position-display moving';
+                    c.pos.textContent = '';
+                    c.pos.append(el('span', 'moving-dot', '●'), ' Moving to ' + Math.round(s.targetPosition) + '%');
+                } else {
+                    c.pos.className = 'position-display';
+                    c.pos.textContent = (s.currentPosition != null ? s.currentPosition : '—') + '%';
+                }
+                if (!c.dragging) c.slider.value = s.moving && s.targetPosition != null ? s.targetPosition : (s.currentPosition || 0);
+                c.slider.setAttribute('aria-label', 'Position for ' + (s.name || 'shade'));
+                [c.slider, c.btnClose, c.btnOpen, c.calSend].concat(c.presetBtns).forEach(function (b) { b.disabled = off; });
+                if (!c.calTouched && document.activeElement !== c.calVal) {
+                    c.calVal.value = s.targetCommand != null ? s.targetCommand : (cal.max || 100);
+                }
+                updateCal(c);
+                tickCard(c);
+            });
+            for (var id in cards) {
+                if (!seen[id]) { cards[id].root.remove(); delete cards[id]; }
+            }
+        }
+
+        function tickCard(c) {
+            c.info2.textContent = 'Raw position: ' + c.rawPos + ' · Last seen ' + ago(c.lastSeen) +
+                (c.queued ? ' · command queued for next poll' : '');
+        }
+        setInterval(function () { for (var id in cards) tickCard(cards[id]); }, 1000);
+
+        async function postCommand(chipID, path, body) {
+            var r = await fetch('/api/shades/' + chipID + '/' + path, {
+                method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+            });
+            return r.json();
+        }
+
+        function refreshSoon() {
+            if (!es || es.readyState !== 1) setTimeout(poll, 500);
+        }
+
         async function sendCmd(chipID, command) {
             log('>>> command: ' + command);
             try {
-                await fetch('/api/shades/' + chipID + '/command', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ command })
-                });
-                setTimeout(loadShades, 1500);
-            } catch(e) {
-                log('Error: ' + e.message);
-            }
+                var j = await postCommand(chipID, 'command', { command: command });
+                log('<<< ' + (j.status || j.error));
+                refreshSoon();
+            } catch(e) { log('Error: ' + e.message); }
         }
-        
+
         async function setPosition(chipID, percent) {
             log('>>> position: ' + percent + '%');
             try {
-                const r = await fetch('/api/shades/' + chipID + '/position', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({ position: parseInt(percent) })
-                });
-                const j = await r.json();
+                var j = await postCommand(chipID, 'position', { position: parseInt(percent) });
                 log('<<< ' + (j.status || j.error) + (j.command != null ? ' (command ' + j.command + ')' : ''));
-                setTimeout(loadShades, 1500);
-            } catch(e) {
-                log('Error: ' + e.message);
-            }
+                refreshSoon();
+            } catch(e) { log('Error: ' + e.message); }
         }
-        
-        loadShades();
-        setInterval(loadShades, 3000);
+
+        // Live updates: SSE, with polling as the fallback.
+        var es = null, pollTimer = null;
+        async function poll() {
+            try { renderShades(await (await fetch('/api/shades')).json()); }
+            catch (e) { log('Error loading: ' + e.message); }
+        }
+        function startPolling() {
+            if (pollTimer) return;
+            poll();
+            pollTimer = setInterval(poll, 3000);
+        }
+        function stopPolling() {
+            if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+        }
+        function connectEvents() {
+            if (!window.EventSource) { startPolling(); return; }
+            es = new EventSource('/api/events');
+            es.onopen = stopPolling;
+            es.onmessage = function (e) {
+                try { renderShades(JSON.parse(e.data)); } catch (err) { log('Bad event: ' + err.message); }
+            };
+            es.onerror = function () { startPolling(); };  // EventSource retries on its own
+        }
+
+        loadHealth();
+        setInterval(loadHealth, 15000);
+        connectEvents();
     </script>
 </body>
 </html>`;
