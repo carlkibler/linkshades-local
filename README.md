@@ -256,7 +256,7 @@ pairing again.
 
 Matter measures position as percent *closed* (0 = open); the bridge converts. The shade
 reports only when a move finishes, so the bridge treats any new position as "arrived" and
-marks the movement stopped. A move with no report within 90s is also marked stopped.
+marks the movement stopped. A move with no report within 180s is also marked stopped (a full run takes about 2 minutes).
 `STOP` is accepted but does nothing, because no stop command is known.
 
 One bridge process exposes one shade. For more shades, run another instance with its own

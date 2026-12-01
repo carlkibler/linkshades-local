@@ -120,3 +120,29 @@ test('health shape and unknown route', async () => {
   assert.equal((await srv.get('/nope')).status, 404);
   assert.equal((await srv.get('/api/shades/1/unknown')).status, 404);
 });
+
+test('moving survives a mid-move heartbeat and clears when the new position arrives', async () => {
+  const s = await connect(1020);
+  s.status(870);                                   // 52% open
+  await until(() => s.frames.length === 1);
+  await srv.post('/api/shades/1020/position', { position: 100 });
+  await until(() => s.frames.length === 2);
+  assert.equal((await srv.shade(1020)).moving, true);
+  s.status(870);                                   // 60s heartbeat lands mid-move, old position
+  await until(() => s.frames.length === 3);
+  assert.equal((await srv.shade(1020)).moving, true, 'heartbeat with old position must not end the move');
+  s.status(1000);                                  // move finished
+  await until(() => s.frames.length === 4);
+  assert.equal((await srv.shade(1020)).moving, false);
+});
+
+test('a no-op command (already at target) clears moving on the next status', async () => {
+  const s = await connect(1021);
+  s.status(1000);
+  await until(() => s.frames.length === 1);
+  await srv.post('/api/shades/1021/position', { position: 100 });
+  await until(() => s.frames.length === 2);
+  s.status(1000);
+  await until(() => s.frames.length === 3);
+  assert.equal((await srv.shade(1021)).moving, false);
+});

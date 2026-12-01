@@ -741,6 +741,7 @@ server.on('upgrade', (req, socket, head) => {
                         shade.online = true;
                         shade.model = data.model;
                         shade.firmware = data.version;
+                        const positionChanged = shade.rawPosition !== data.position;
                         shade.rawPosition = data.position;
                         shade.currentPosition = positionToPercent(data.position);
 
@@ -754,8 +755,15 @@ server.on('upgrade', (req, socket, head) => {
                         }
 
                         socket.lastStatusAt = Date.now();
-                        // A status with a command still queued isn't the move finishing.
-                        if (!pendingCommands.has(chipID)) movingShades.delete(chipID);
+                        // The move is done when the shade reports a new position or the target.
+                        // Not on any status: the 60s heartbeat can land mid-move carrying the
+                        // old position (observed: 52%->100% took ~56s). A status with a command
+                        // still queued isn't the move finishing either.
+                        const atTarget = shade.targetCommand != null &&
+                            Math.abs(data.position / 10 - shade.targetCommand) <= 1;
+                        if (!pendingCommands.has(chipID) && (positionChanged || atTarget)) {
+                            movingShades.delete(chipID);
+                        }
                         replyToStatus(chipID, socket);
                         broadcast();
                     }

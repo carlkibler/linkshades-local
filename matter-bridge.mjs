@@ -100,7 +100,7 @@ function validPasscode() {
 // ---- the device ------------------------------------------------------------
 let chipID;
 let moveStartedAt = 0;      // when the last controller command went out
-const MOVE_TIMEOUT_MS = 90000;
+const MOVE_TIMEOUT_MS = 180000;   // a full 0->100% run takes ~2 min (48% took 56s)
 
 class LinkShadeCoveringServer extends WindowCoveringServer.with(
     WindowCovering.Feature.Lift,
