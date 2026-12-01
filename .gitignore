@@ -1,0 +1,6 @@
+node_modules/
+.env
+shades_data.json
+.matter-storage/
+.playwright-mcp/
+AGENTS.local.md

@@ -1,0 +1,10 @@
+{
+  "name": "linkshades",
+  "version": "1.0.0",
+  "description": "LinkShades local control server",
+  "main": "server.js",
+  "dependencies": {
+    "@matter/main": "^0.18.1",
+    "mqtt": "^5.0.0"
+  }
+}
