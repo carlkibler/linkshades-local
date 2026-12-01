@@ -3,6 +3,8 @@
   "version": "1.0.0",
   "description": "LinkShades local control server",
   "main": "server.js",
+  "scripts": {"test": "node --test test/*.test.mjs"},
+  "engines": {"node": ">=20"},
   "dependencies": {
     "@matter/main": "^0.18.1",
     "mqtt": "^5.0.0"

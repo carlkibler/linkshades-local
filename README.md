@@ -322,6 +322,16 @@ firmware checks, only the WebSocket.
 [SETUP.md](SETUP.md) covers power cycling, factory reset, and WiFi re-provisioning.
 For a full trace of a connection, set `DEBUG_WS=true`.
 
+## Tests
+
+Black-box tests start `server.js` on a free port with a temporary data file and fast
+timers, then drive it with a fake shade over WebSocket. They need no dependencies and run
+in a few seconds on Node 22+ (for the built-in `WebSocket` client).
+
+```bash
+npm test        # node --test test/*.test.mjs
+```
+
 ## Project layout
 
 ```
@@ -334,6 +344,7 @@ SETUP.md             first-time setup, power cycle vs. factory reset
 NOTES.md             field notes and layered network diagnostics
 docs/future-work.md  hardware and firmware ideas
 AGENTS.md            guidance for coding agents working on this repo
+test/                black-box protocol tests with a fake shade
 ```
 
 ## License
